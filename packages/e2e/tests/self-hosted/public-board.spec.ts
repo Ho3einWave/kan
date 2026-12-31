@@ -1,6 +1,7 @@
 import type { Page } from "@playwright/test";
 import { expect, test } from "@playwright/test";
 
+import { apiBaseURL } from "../support/api-base-url";
 import { AuthPage } from "../support/pages/auth-page";
 import { BoardPage } from "../support/pages/board-page";
 import { DashboardPage } from "../support/pages/dashboard-page";
@@ -14,14 +15,10 @@ async function getBoardSlug(page: Page) {
   }
 
   const response = await page.request.get(
-    `/api/trpc/board.byId?batch=1&input=${encodeURIComponent(
-      JSON.stringify({ "0": { json: { boardPublicId } } }),
-    )}`,
+    `${apiBaseURL}/v1/boards/${boardPublicId}`,
   );
-  const body = (await response.json()) as [
-    { result: { data: { json: { slug: string } } } },
-  ];
-  return body[0].result.data.json.slug;
+  const body = (await response.json()) as { slug: string };
+  return body.slug;
 }
 
 test(
@@ -45,14 +42,15 @@ test(
       throw new Error("workspacePublicId not found in localStorage");
     }
 
-    await board.createBoard("Public Board Test");
+    await board.createBoard("RS");
     await board.createList("To do");
     await board.createCard("Visible to anyone");
     const publicBoardSlug = await getBoardSlug(page);
+    expect(publicBoardSlug).toBe("rs");
 
     await page.getByRole("button", { name: "Visibility" }).click();
     await page
-      .getByRole("checkbox", { name: "Public" })
+      .getByRole("menuitemcheckbox", { name: "Public" })
       .filter({ visible: true })
       .click();
 
@@ -64,9 +62,7 @@ test(
     const anonPage = await anonContext.newPage();
 
     await anonPage.goto(`/${workspacePublicId}/${publicBoardSlug}`);
-    await expect(
-      anonPage.getByRole("heading", { name: "Public Board Test" }),
-    ).toBeVisible();
+    await expect(anonPage.getByRole("heading", { name: "RS" })).toBeVisible();
     await expect(anonPage.getByText("Visible to anyone")).toBeVisible();
 
     await anonPage.goto(`/${workspacePublicId}/${privateBoardSlug}`);

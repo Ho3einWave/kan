@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 
+import { apiBaseURL } from "../support/api-base-url";
 import { AuthPage } from "../support/pages/auth-page";
 import { BoardPage } from "../support/pages/board-page";
 import { CardPage } from "../support/pages/card-page";
@@ -23,6 +24,8 @@ test(
     await dashboard.expectSignedInAs(user);
 
     await board.createBoard("E2E Test Board");
+    const boardPublicId = page.url().split("/boards/")[1];
+    if (!boardPublicId) throw new Error("Could not resolve boardPublicId");
     await board.createList("To do");
     await board.createCard("Card detail test card");
     await board.openCard("Card detail test card");
@@ -54,32 +57,62 @@ test(
     if (!cardPublicId) throw new Error("Could not resolve cardPublicId");
 
     const cardResponse = await page.request.get(
-      `/api/trpc/card.byId?batch=1&input=${encodeURIComponent(
-        JSON.stringify({ "0": { json: { cardPublicId } } }),
-      )}`,
+      `${apiBaseURL}/v1/cards/${cardPublicId}`,
     );
-    const cardBody = (await cardResponse.json()) as [
-      {
-        result: {
-          data: {
-            json: {
-              members: {
-                email: string;
-                user: { name: string | null } | null;
-              }[];
-              dueDate: string | null;
-            };
-          };
-        };
-      },
-    ];
-    const cardJson = cardBody[0].result.data.json;
+    const cardBody = (await cardResponse.json()) as {
+      members: {
+        email: string;
+        user: { name: string | null } | null;
+      }[];
+      dueDate: string | null;
+    };
+    const cardJson = cardBody;
     expect(
       cardJson.members.some(
         (m) => m.user?.name === user.name || m.email === user.email,
       ),
     ).toBe(true);
     expect(cardJson.dueDate).not.toBeNull();
+
+    const boardResponse = await page.request.get(
+      `${apiBaseURL}/v1/boards/${boardPublicId}?cardView=summary`,
+    );
+    expect(boardResponse.ok()).toBe(true);
+    const boardBody = (await boardResponse.json()) as {
+      lists: {
+        cards: {
+          publicId: string;
+          description: string | null;
+          attachments: { publicId: string }[];
+          comments: { publicId: string }[];
+          checklists: { publicId: string }[];
+          summary?: {
+            hasDescription: boolean;
+            attachmentCount: number;
+            hasComments: boolean;
+            checklistItemCount: number;
+            completedChecklistItemCount: number;
+          };
+        }[];
+      }[];
+    };
+    const boardCard = boardBody.lists
+      .flatMap((list) => list.cards)
+      .find((item) => item.publicId === cardPublicId);
+
+    expect(boardCard).toMatchObject({
+      description: null,
+      attachments: [],
+      comments: [],
+      checklists: [],
+      summary: {
+        hasDescription: false,
+        attachmentCount: 0,
+        hasComments: false,
+        checklistItemCount: 1,
+        completedChecklistItemCount: 1,
+      },
+    });
 
     await card.deleteChecklist();
     await expect(

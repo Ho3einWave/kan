@@ -1,4 +1,4 @@
-import { count, eq, isNull } from "drizzle-orm";
+import { and, count, eq, isNull } from "drizzle-orm";
 
 import type { dbClient } from "@kan/db/client";
 import { comments } from "@kan/db/schema";
@@ -38,6 +38,28 @@ export const create = async (
   return result;
 };
 
+export const bulkCreate = async (
+  db: dbClient,
+  commentInputs: {
+    cardId: number;
+    comment: string;
+    createdBy: string | null;
+    createdAt?: Date;
+  }[],
+) => {
+  return db
+    .insert(comments)
+    .values(
+      commentInputs.map((input) => ({ ...input, publicId: generateUID() })),
+    )
+    .returning({
+      id: comments.id,
+      cardId: comments.cardId,
+      comment: comments.comment,
+      createdAt: comments.createdAt,
+    });
+};
+
 export const getByPublicId = (db: dbClient, publicId: string) => {
   return db.query.comments.findFirst({
     columns: {
@@ -46,8 +68,10 @@ export const getByPublicId = (db: dbClient, publicId: string) => {
       comment: true,
       createdBy: true,
       cardId: true,
+      createdAt: true,
+      updatedAt: true,
     },
-    where: eq(comments.publicId, publicId),
+    where: and(eq(comments.publicId, publicId), isNull(comments.deletedAt)),
   });
 };
 

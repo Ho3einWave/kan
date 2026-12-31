@@ -7,7 +7,9 @@ export const locales = [
   "nl",
   "ru",
   "pl",
-  "ptbr",
+  "pt-BR",
+  "da",
+  "tr",
   "fa",
 ] as const;
 
@@ -24,7 +26,9 @@ export const localeNames: Record<Locale, string> = {
   nl: "Nederlands",
   ru: "Русский",
   pl: "Polski",
-  ptbr: "Português",
+  "pt-BR": "Português",
+  da: "Dansk",
+  tr: "Türkçe",
   fa: "فارسی",
 };
 
@@ -35,5 +39,4 @@ export type TextDirection = "ltr" | "rtl";
 export const getLocaleDirection = (locale: Locale): TextDirection =>
   RTL_LOCALES.includes(locale) ? "rtl" : "ltr";
 
-export const getHtmlLang = (locale: Locale): string =>
-  locale === "ptbr" ? "pt-BR" : locale;
+export const getHtmlLang = (locale: Locale): string => locale;

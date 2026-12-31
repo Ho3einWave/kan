@@ -1,7 +1,8 @@
 import type { Browser, Locator, Page } from "@playwright/test";
-import { test } from "@playwright/test";
+import { expect, test } from "@playwright/test";
 
 import type { TestUser } from "../support/test-user";
+import { apiBaseURL } from "../support/api-base-url";
 import {
   clearMailpitInbox,
   expectMailpitMessageCountToRemain,
@@ -13,7 +14,7 @@ import { DashboardPage } from "../support/pages/dashboard-page";
 import { MembersPage } from "../support/pages/members-page";
 import { SelfHostedOnboardingPage } from "../support/pages/self-hosted-onboarding-page";
 import { createTestUser } from "../support/test-user";
-import { waitForTrpcMutation } from "../support/wait-for-trpc";
+import { waitForApi } from "../support/wait-for-api";
 
 async function joinWorkspace(
   ownerPage: Page,
@@ -35,6 +36,29 @@ async function joinWorkspace(
     timeout: 20_000,
   });
   await memberContext.close();
+}
+
+async function addToBoard(page: Page, boardPublicId: string, email: string) {
+  const workspacePublicId = await page.evaluate(() =>
+    localStorage.getItem("workspacePublicId"),
+  );
+  if (!workspacePublicId)
+    throw new Error("workspacePublicId not found in localStorage");
+
+  const workspaceResponse = await page.request.get(
+    `${apiBaseURL}/v1/workspaces/${workspacePublicId}`,
+  );
+  const workspaceBody = (await workspaceResponse.json()) as {
+    members: { publicId: string; email?: string }[];
+  };
+  const member = workspaceBody.members.find((m) => m.email === email);
+  if (!member) throw new Error(`Could not resolve member ${email}`);
+
+  const response = await page.request.post(
+    `${apiBaseURL}/v1/boards/${boardPublicId}/members`,
+    { data: { workspaceMemberPublicId: member.publicId } },
+  );
+  expect(response.ok()).toBe(true);
 }
 
 function commentEditor(page: Page): Locator {
@@ -67,7 +91,7 @@ async function startEditingComment(page: Page): Promise<Locator> {
 }
 
 async function saveComment(page: Page) {
-  const updated = waitForTrpcMutation(page, "card.updateComment");
+  const updated = waitForApi(page, "PATCH", /^\/cards\/[^/]+\/comments\//);
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await updated;
 }
@@ -95,16 +119,20 @@ test(
     const boardUrl = page.url();
 
     await joinWorkspace(page, browser, recipient);
+    // Mention emails only go to people who can see the board.
+    const boardPublicId = boardUrl.split("/boards/")[1];
+    if (!boardPublicId) throw new Error("Could not resolve board from URL");
+    await addToBoard(page, boardPublicId, recipient.email);
     await page.goto(boardUrl);
     await board.openCard("Mention email card");
-    await clearMailpitInbox();
+    await clearMailpitInbox(recipient.email);
 
     const newCommentEditor = commentEditor(page);
     await newCommentEditor.click();
     await newCommentEditor.pressSequentially("Please review this, ");
     await insertMention(page, newCommentEditor, recipient.name);
 
-    const added = waitForTrpcMutation(page, "card.addComment");
+    const added = waitForApi(page, "POST", /^\/cards\/[^/]+\/comments$/);
     await page
       .getByRole("button", { name: "Submit comment", exact: true })
       .click();

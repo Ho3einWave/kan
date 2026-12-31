@@ -15,7 +15,7 @@ import {
 
 import { workspacePlans } from "@kan/shared/utils";
 
-import { boards } from "./boards";
+import { boardMembers, boards } from "./boards";
 import { workspaceMemberPermissions, workspaceRoles } from "./permissions";
 import { subscription } from "./subscriptions";
 import { users } from "./users";
@@ -106,6 +106,7 @@ export const workspaceMembers = pgTable("workspace_members", {
     { onDelete: "restrict" },
   ),
   status: memberStatusEnum("status").default("invited").notNull(),
+  inviteEmailSent: boolean("inviteEmailSent").default(true).notNull(),
 }).enableRLS();
 
 export const workspaceMembersRelations = relations(
@@ -127,6 +128,7 @@ export const workspaceMembersRelations = relations(
       relationName: "workspaceMemberRole",
     }),
     permissions: many(workspaceMemberPermissions),
+    boardMemberships: many(boardMembers),
   }),
 );
 

@@ -4,11 +4,14 @@ import {
   count,
   desc,
   eq,
-  gt,
+  ilike,
   inArray,
+  isNotNull,
   isNull,
+  lt,
   sql,
 } from "drizzle-orm";
+import { generateKeyBetween } from "fractional-indexing";
 
 import type { dbClient } from "@kan/db/client";
 import {
@@ -25,6 +28,30 @@ import {
   workspaces,
 } from "@kan/db/schema";
 import { generateUID } from "@kan/shared/utils";
+
+import type { DbTransaction, Siblings, Slot } from "./position";
+import { afterCursor, toPage } from "./pagination";
+import { neighbours as siblingNeighbours } from "./position";
+
+// Cards that are on the board: the only ones that hold a position in a list.
+export const activeCard = sql`(${cards.deletedAt} is null and ${cards.archivedAt} is null)`;
+
+export type { Slot } from "./position";
+
+const cardSiblings = (listId: number): Siblings => ({
+  table: cards,
+  id: cards.id,
+  position: cards.position,
+  where: and(eq(cards.listId, listId), activeCard),
+  parent: { table: lists, id: lists.id, value: listId },
+});
+
+const neighbours = (
+  tx: DbTransaction,
+  listId: number,
+  slot?: Slot,
+  cardId?: number,
+) => siblingNeighbours(tx, cardSiblings(listId), slot, cardId);
 
 export const getCount = async (db: dbClient) => {
   const result = await db
@@ -43,46 +70,20 @@ export const create = async (
     createdBy: string;
     listId: number;
     workspaceId: number;
-    position: "start" | "end";
+    position: "start" | "end" | Slot;
     dueDate?: Date | null;
   },
 ) => {
   return db.transaction(async (tx) => {
-    let index = 0;
-
-    if (cardInput.position === "end") {
-      const lastCard = await tx.query.cards.findFirst({
-        columns: {
-          index: true,
-        },
-        where: and(eq(cards.listId, cardInput.listId), isNull(cards.deletedAt)),
-        orderBy: desc(cards.index),
-      });
-
-      if (lastCard) index = lastCard.index + 1;
-    }
-
-    const getExistingCardAtIndex = async () =>
-      tx.query.cards.findFirst({
-        columns: {
-          id: true,
-        },
-        where: and(
-          eq(cards.listId, cardInput.listId),
-          eq(cards.index, index),
-          isNull(cards.deletedAt),
-        ),
-      });
-
-    const existingCardAtIndex = await getExistingCardAtIndex();
-
-    if (existingCardAtIndex?.id) {
-      await tx.execute(sql`
-        UPDATE card
-        SET index = index + 1
-        WHERE "listId" = ${cardInput.listId} AND index >= ${index} AND "deletedAt" IS NULL;
-      `);
-    }
+    const slot =
+      cardInput.position === "start"
+        ? { index: 0 }
+        : cardInput.position === "end"
+          ? {}
+          : cardInput.position;
+    const position = generateKeyBetween(
+      ...(await neighbours(tx, cardInput.listId, slot)),
+    );
 
     const [counterResult] = await tx
       .update(workspaces)
@@ -103,7 +104,7 @@ export const create = async (
         description: cardInput.description,
         createdBy: cardInput.createdBy,
         listId: cardInput.listId,
-        index: index,
+        position,
         cardNumber,
         dueDate: cardInput.dueDate ?? null,
       })
@@ -123,48 +124,131 @@ export const create = async (
       createdBy: cardInput.createdBy,
     });
 
-    const countExpr = sql<number>`COUNT(*)`.mapWith(Number);
-
-    const duplicateIndices = await tx
-      .select({
-        index: cards.index,
-        count: countExpr,
-      })
-      .from(cards)
-      .where(and(eq(cards.listId, result[0].listId), isNull(cards.deletedAt)))
-      .groupBy(cards.listId, cards.index)
-      .having(gt(countExpr, 1));
-
-    if (duplicateIndices.length > 0) {
-      // Compact indices for this list to sequential values (0..n-1) preserving order
-      await tx.execute(sql`
-        WITH ordered AS (
-          SELECT id, ROW_NUMBER() OVER (ORDER BY "index", id) - 1 AS new_index
-          FROM "card"
-          WHERE "listId" = ${result[0].listId} AND "deletedAt" IS NULL
-        )
-        UPDATE "card" c
-        SET "index" = o.new_index
-        FROM ordered o
-        WHERE c.id = o.id;
-      `);
-
-      // Last resort: verify fix; rollback if duplicates persist
-      const postFixDupes = await tx
-        .select({ index: cards.index, count: countExpr })
-        .from(cards)
-        .where(and(eq(cards.listId, result[0].listId), isNull(cards.deletedAt)))
-        .groupBy(cards.listId, cards.index)
-        .having(gt(countExpr, 1));
-
-      if (postFixDupes.length > 0) {
-        throw new Error(
-          `Invariant violation: duplicate card indices remain after compaction in list ${result[0].listId}`,
-        );
-      }
-    }
-
     return result[0];
+  });
+};
+
+/**
+ * Labels are board-scoped (labels.boardId) but _card_labels stores only
+ * (cardId, labelId), so the database cannot reject a card being linked to a
+ * label from another board. Every writer below goes through this, which is why
+ * it lives here rather than in the routers: the permission checks upstream are
+ * all workspace-scoped, and a workspace holds many boards.
+ *
+ * A card's board is not a property of the card, it is a property of whatever
+ * list its listId currently points at, and card.update can repoint that. So the
+ * check and the insert run in one transaction with the CARD rows locked
+ * (FOR UPDATE OF card): a concurrent card move blocks until this commits.
+ *
+ * Scope of that lock, stated rather than implied: it covers card.listId
+ * changing. It does NOT lock lists, so it would not stop a writer that
+ * retargeted a list to another board without touching the card row. Nothing
+ * mutates lists.boardId today, so that path does not exist yet.
+ *
+ * Throws on any mismatch rather than filtering. A caller wanting a subset must
+ * select it before calling, so a drop is a decision rather than a side effect.
+ */
+
+export const cardLabelViolations = [
+  "card_not_found",
+  "label_not_found",
+  "board_mismatch",
+] as const;
+export type CardLabelViolation = (typeof cardLabelViolations)[number];
+
+/**
+ * Distinguishes the three ways a card-label link can be illegitimate. Callers
+ * map these to a status code; a bare Error left every writer that did not
+ * pre-validate reporting a client-correctable input as a 500, and reported a
+ * missing row as a board mismatch.
+ */
+export class CardLabelBoardError extends Error {
+  constructor(
+    readonly violation: CardLabelViolation,
+    readonly cardId: number,
+    readonly labelId: number,
+  ) {
+    super(
+      violation === "card_not_found"
+        ? `Card ${cardId} not found`
+        : violation === "label_not_found"
+          ? `Label ${labelId} not found`
+          : `Label ${labelId} does not belong to the board of card ${cardId}`,
+    );
+    this.name = "CardLabelBoardError";
+  }
+}
+
+export const assertCardLabelBoardsMatch = async (
+  tx: DbTransaction,
+  pairs: { cardId: number; labelId: number }[],
+) => {
+  if (!pairs.length) return;
+
+  {
+    const cardIds = [...new Set(pairs.map((pair) => pair.cardId))];
+    const labelIds = [...new Set(pairs.map((pair) => pair.labelId))];
+
+    const cardBoards = await tx
+      .select({ cardId: cards.id, boardId: lists.boardId })
+      .from(cards)
+      .innerJoin(lists, eq(cards.listId, lists.id))
+      .where(inArray(cards.id, cardIds))
+      .orderBy(cards.id)
+      .for("update", { of: cards });
+
+    const labelBoards = await tx
+      .select({ labelId: labels.id, boardId: labels.boardId })
+      .from(labels)
+      .where(inArray(labels.id, labelIds));
+
+    const boardOfCard = new Map(cardBoards.map((r) => [r.cardId, r.boardId]));
+    const boardOfLabel = new Map(
+      labelBoards.map((r) => [r.labelId, r.boardId]),
+    );
+
+    for (const pair of pairs) {
+      const cardBoardId = boardOfCard.get(pair.cardId);
+      const labelBoardId = boardOfLabel.get(pair.labelId);
+
+      // An unknown card or label fails closed: without both boards there is no
+      // evidence the link is legitimate.
+      if (cardBoardId === undefined)
+        throw new CardLabelBoardError(
+          "card_not_found",
+          pair.cardId,
+          pair.labelId,
+        );
+
+      if (labelBoardId === undefined)
+        throw new CardLabelBoardError(
+          "label_not_found",
+          pair.cardId,
+          pair.labelId,
+        );
+
+      if (cardBoardId !== labelBoardId)
+        throw new CardLabelBoardError(
+          "board_mismatch",
+          pair.cardId,
+          pair.labelId,
+        );
+    }
+  }
+};
+
+const insertCardLabelsCheckedTx = async (
+  db: dbClient,
+  pairs: { cardId: number; labelId: number }[],
+) => {
+  return db.transaction(async (tx) => {
+    await assertCardLabelBoardsMatch(tx, pairs);
+
+    return tx
+      .insert(cardsToLabels)
+      .values(pairs)
+      .onConflictDoNothing()
+      .returning();
   });
 };
 
@@ -175,12 +259,9 @@ export const bulkCreateCardLabelRelationships = async (
     labelId: number;
   }[],
 ) => {
-  const result = await db
-    .insert(cardsToLabels)
-    .values(cardLabelRelationshipInput)
-    .returning();
+  if (!cardLabelRelationshipInput.length) return [];
 
-  return result;
+  return insertCardLabelsCheckedTx(db, cardLabelRelationshipInput);
 };
 
 export const bulkCreateCardWorkspaceMemberRelationships = async (
@@ -229,27 +310,6 @@ export const update = async (
   return result;
 };
 
-export const getCardWithListByPublicId = (
-  db: dbClient,
-  cardPublicId: string,
-) => {
-  return db.query.cards.findFirst({
-    columns: {
-      id: true,
-      index: true,
-    },
-    with: {
-      list: {
-        columns: {
-          id: true,
-          boardId: true,
-        },
-      },
-    },
-    where: and(eq(cards.publicId, cardPublicId), isNull(cards.deletedAt)),
-  });
-};
-
 export const getByPublicId = (db: dbClient, cardPublicId: string) => {
   return db.query.cards.findFirst({
     columns: {
@@ -259,6 +319,8 @@ export const getByPublicId = (db: dbClient, cardPublicId: string) => {
       description: true,
       listId: true,
       dueDate: true,
+      archivedAt: true,
+      deletedAt: true,
     },
     with: {
       list: {
@@ -295,12 +357,12 @@ export const bulkCreate = async (
     workspaceId: number;
     index: number;
     importId?: number;
+    dueDate?: Date | null;
   }[],
 ) => {
   if (cardInput.length === 0) return [];
 
   return db.transaction(async (tx) => {
-    // Group incoming cards by list to compute safe, sequential indices per list
     const byList = new Map<number, typeof cardInput>();
     for (const item of cardInput) {
       const arr = byList.get(item.listId) ?? [];
@@ -341,22 +403,19 @@ export const bulkCreate = async (
       description: string | null;
       createdBy: string;
       listId: number;
-      index: number;
+      position: string;
       cardNumber: number;
       importId?: number;
+      dueDate: Date | null;
     }[] = [];
 
-    // For each list, append incoming cards after current max index, preserving incoming order
-    for (const [listId, items] of byList.entries()) {
-      const last = await tx.query.cards.findFirst({
-        columns: { index: true },
-        where: and(eq(cards.listId, listId), isNull(cards.deletedAt)),
-        orderBy: [desc(cards.index)],
-      });
-
-      let nextIndex = last ? last.index + 1 : 0;
+    // Locked in id order so concurrent imports can't deadlock.
+    for (const [listId, items] of [...byList].sort(([a], [b]) => a - b)) {
+      const [after, before] = await neighbours(tx, listId);
+      let position = after;
       const sorted = [...items].sort((a, b) => a.index - b.index);
       for (const it of sorted) {
+        position = generateKeyBetween(position, before);
         const queue = cardNumberByWorkspaceQueue.get(it.workspaceId);
         const cardNumber = queue?.shift();
         if (cardNumber === undefined)
@@ -369,9 +428,10 @@ export const bulkCreate = async (
           description: it.description,
           createdBy: it.createdBy,
           listId: it.listId,
-          index: nextIndex++,
+          position,
           cardNumber,
           importId: it.importId,
+          dueDate: it.dueDate ?? null,
         });
       }
     }
@@ -379,45 +439,7 @@ export const bulkCreate = async (
     const inserted = await tx
       .insert(cards)
       .values(allValuesToInsert)
-      .returning({ id: cards.id });
-
-    // Post-insert: compact per list if duplicates exist; then verify
-    const countExpr = sql<number>`COUNT(*)`.mapWith(Number);
-    for (const listId of byList.keys()) {
-      const duplicateIndices = await tx
-        .select({ index: cards.index, count: countExpr })
-        .from(cards)
-        .where(and(eq(cards.listId, listId), isNull(cards.deletedAt)))
-        .groupBy(cards.listId, cards.index)
-        .having(gt(countExpr, 1));
-
-      if (duplicateIndices.length > 0) {
-        await tx.execute(sql`
-          WITH ordered AS (
-            SELECT id, ROW_NUMBER() OVER (ORDER BY "index", id) - 1 AS new_index
-            FROM "card"
-            WHERE "listId" = ${listId} AND "deletedAt" IS NULL
-          )
-          UPDATE "card" c
-          SET "index" = o.new_index
-          FROM ordered o
-          WHERE c.id = o.id;
-        `);
-
-        const postFixDupes = await tx
-          .select({ index: cards.index, count: countExpr })
-          .from(cards)
-          .where(and(eq(cards.listId, listId), isNull(cards.deletedAt)))
-          .groupBy(cards.listId, cards.index)
-          .having(gt(countExpr, 1));
-
-        if (postFixDupes.length > 0) {
-          throw new Error(
-            `Invariant violation: duplicate card indices remain after compaction in list ${listId}`,
-          );
-        }
-      }
-    }
+      .returning({ id: cards.id, publicId: cards.publicId });
 
     return inserted;
   });
@@ -427,13 +449,9 @@ export const createCardLabelRelationship = async (
   db: dbClient,
   cardLabelRelationshipInput: { cardId: number; labelId: number },
 ) => {
-  const [result] = await db
-    .insert(cardsToLabels)
-    .values({
-      cardId: cardLabelRelationshipInput.cardId,
-      labelId: cardLabelRelationshipInput.labelId,
-    })
-    .returning();
+  const [result] = await insertCardLabelsCheckedTx(db, [
+    cardLabelRelationshipInput,
+  ]);
 
   return result;
 };
@@ -442,10 +460,12 @@ export const bulkCreateCardLabelRelationship = async (
   db: dbClient,
   cardLabelRelationshipInput: { cardId: number; labelId: number }[],
 ) => {
-  const [result] = await db
-    .insert(cardsToLabels)
-    .values(cardLabelRelationshipInput)
-    .returning();
+  if (!cardLabelRelationshipInput.length) return undefined;
+
+  const [result] = await insertCardLabelsCheckedTx(
+    db,
+    cardLabelRelationshipInput,
+  );
 
   return result;
 };
@@ -472,6 +492,7 @@ export const createCardMemberRelationship = async (
       cardId: cardMemberRelationshipInput.cardId,
       workspaceMemberId: cardMemberRelationshipInput.memberId,
     })
+    .onConflictDoNothing()
     .returning();
 
   return { success: !!result };
@@ -490,7 +511,9 @@ export const getWithListAndMembersByPublicId = async (
       dueDate: true,
       createdBy: true,
       cardNumber: true,
-      index: true,
+      listId: true,
+      position: true,
+      archivedAt: true,
     },
     with: {
       labels: {
@@ -519,20 +542,18 @@ export const getWithListAndMembersByPublicId = async (
         columns: {
           publicId: true,
           name: true,
-          index: true,
         },
         where: isNull(checklists.deletedAt),
-        orderBy: asc(checklists.index),
+        orderBy: [asc(checklists.position), asc(checklists.id)],
         with: {
           items: {
             columns: {
               publicId: true,
               title: true,
               completed: true,
-              index: true,
             },
             where: isNull(checklistItems.deletedAt),
-            orderBy: asc(checklistItems.index),
+            orderBy: [asc(checklistItems.position), asc(checklistItems.id)],
           },
         },
       },
@@ -562,32 +583,12 @@ export const getWithListAndMembersByPublicId = async (
                   name: true,
                 },
                 where: isNull(lists.deletedAt),
-                orderBy: asc(lists.index),
+                orderBy: [asc(lists.position), asc(lists.id)],
               },
               workspace: {
                 columns: {
                   publicId: true,
                   cardPrefix: true,
-                },
-                with: {
-                  members: {
-                    columns: {
-                      publicId: true,
-                      email: true,
-                      status: true,
-                    },
-                    with: {
-                      user: {
-                        columns: {
-                          id: true,
-                          name: true,
-                          email: true,
-                          image: true,
-                        },
-                      },
-                    },
-                    where: isNull(workspaceMembers.deletedAt),
-                  },
                 },
               },
             },
@@ -602,6 +603,7 @@ export const getWithListAndMembersByPublicId = async (
             columns: {
               publicId: true,
               email: true,
+              status: true,
             },
             with: {
               user: {
@@ -616,88 +618,34 @@ export const getWithListAndMembersByPublicId = async (
           },
         },
       },
-      activities: {
-        columns: {
-          publicId: true,
-          type: true,
-          createdAt: true,
-          fromIndex: true,
-          toIndex: true,
-          fromTitle: true,
-          toTitle: true,
-          fromDescription: true,
-          toDescription: true,
-          fromDueDate: true,
-          toDueDate: true,
-        },
-        with: {
-          fromList: {
-            columns: {
-              publicId: true,
-              name: true,
-              index: true,
-            },
-          },
-          toList: {
-            columns: {
-              publicId: true,
-              name: true,
-              index: true,
-            },
-          },
-          label: {
-            columns: {
-              publicId: true,
-              name: true,
-            },
-          },
-          member: {
-            columns: {
-              publicId: true,
-            },
-            with: {
-              user: {
-                columns: {
-                  id: true,
-                  name: true,
-                  email: true,
-                },
-              },
-            },
-          },
-          user: {
-            columns: {
-              id: true,
-              name: true,
-              email: true,
-            },
-          },
-          comment: {
-            columns: {
-              publicId: true,
-              comment: true,
-              createdBy: true,
-              updatedAt: true,
-              deletedAt: true,
-            },
-            // https://github.com/drizzle-team/drizzle-orm/issues/2903
-            // where: isNull(comments.deletedAt),
-          },
-        },
-      },
     },
     where: and(eq(cards.publicId, cardPublicId), isNull(cards.deletedAt)),
   });
 
   if (!card) return null;
 
+  const { listId, position, ...rest } = card;
+  const [above] = await db
+    .select({ count: count() })
+    .from(cards)
+    .where(
+      and(
+        eq(cards.listId, listId),
+        activeCard,
+        position ? lt(cards.position, position) : isNotNull(cards.position),
+      ),
+    );
+
   const formattedResult = {
-    ...card,
+    ...rest,
+    index: above?.count ?? 0,
+    checklists: card.checklists.map((checklist, index) => ({
+      ...checklist,
+      index,
+      items: checklist.items.map((item, index) => ({ ...item, index })),
+    })),
     labels: card.labels.map((label) => label.label),
     members: card.members.map((member) => member.member),
-    activities: card.activities.filter(
-      (activity) => !activity.comment?.deletedAt,
-    ),
   };
 
   return formattedResult;
@@ -707,170 +655,38 @@ export const reorder = async (
   db: dbClient,
   args: {
     newListId: number | undefined;
-    newIndex: number | undefined;
+    slot: Slot;
     cardId: number;
   },
 ) => {
   return db.transaction(async (tx) => {
     const card = await tx.query.cards.findFirst({
-      columns: {
-        id: true,
-        index: true,
-      },
-      where: and(eq(cards.id, args.cardId), isNull(cards.deletedAt)),
-      with: {
-        list: {
-          columns: {
-            id: true,
-            index: true,
-          },
-        },
-      },
+      columns: { id: true, listId: true },
+      where: and(eq(cards.id, args.cardId), activeCard),
     });
 
-    if (!card?.list)
-      throw new Error(`Card not found for public ID ${args.cardId}`);
+    if (!card) throw new Error(`Card not found for ID ${args.cardId}`);
 
-    const currentList = card.list;
-    const currentIndex = card.index;
-    let newList:
-      | { id: number; index: number; cards: { id: number; index: number }[] }
-      | undefined;
+    const listId = args.newListId ?? card.listId;
 
     if (args.newListId) {
-      newList = await tx.query.lists.findFirst({
-        columns: {
-          id: true,
-          index: true,
-        },
-        with: {
-          cards: {
-            columns: {
-              id: true,
-              index: true,
-            },
-            orderBy: desc(cards.index),
-            limit: 1,
-          },
-        },
+      const list = await tx.query.lists.findFirst({
+        columns: { id: true },
         where: and(eq(lists.id, args.newListId), isNull(lists.deletedAt)),
       });
 
-      if (!newList)
-        throw new Error(`List not found for public ID ${args.newListId}`);
+      if (!list) throw new Error(`List not found for ID ${args.newListId}`);
     }
 
-    let newIndex = args.newIndex;
-
-    if (newIndex === undefined) {
-      const lastCardIndex = newList?.cards.length
-        ? newList.cards[0]?.index
-        : undefined;
-
-      newIndex = lastCardIndex !== undefined ? lastCardIndex + 1 : 0;
-    }
-
-    if (currentList.id === newList?.id) {
-      await tx.execute(sql`
-        UPDATE card
-        SET index =
-          CASE
-            WHEN index = ${currentIndex} THEN ${newIndex}
-            WHEN ${currentIndex} < ${newIndex} AND index > ${currentIndex} AND index <= ${newIndex} THEN index - 1
-            WHEN ${currentIndex} > ${newIndex} AND index >= ${newIndex} AND index < ${currentIndex} THEN index + 1
-            ELSE index
-          END
-        WHERE "listId" = ${currentList.id} AND "deletedAt" IS NULL;
-      `);
-    } else {
-      await tx.execute(sql`
-        UPDATE card
-        SET index = index + 1
-        WHERE "listId" = ${newList?.id} AND index >= ${newIndex} AND "deletedAt" IS NULL;
-      `);
-
-      await tx.execute(sql`
-        UPDATE card
-        SET index = index - 1
-        WHERE "listId" = ${currentList.id} AND index >= ${currentIndex} AND "deletedAt" IS NULL;
-      `);
-
-      await tx.execute(sql`
-        UPDATE card
-        SET "listId" = ${newList?.id}, index = ${newIndex}
-        WHERE id = ${card.id} AND "deletedAt" IS NULL;
-      `);
-    }
-
-    const countExpr = sql<number>`COUNT(*)`.mapWith(Number);
-
-    const duplicateIndices = await tx
-      .select({
-        index: cards.index,
-        count: countExpr,
-      })
-      .from(cards)
-      .where(
-        and(
-          inArray(
-            cards.listId,
-            [currentList.id, newList?.id].filter((id) => id !== undefined),
-          ),
-          isNull(cards.deletedAt),
+    await tx
+      .update(cards)
+      .set({
+        listId,
+        position: generateKeyBetween(
+          ...(await neighbours(tx, listId, args.slot, card.id)),
         ),
-      )
-      .groupBy(cards.listId, cards.index)
-      .having(gt(countExpr, 1));
-
-    if (duplicateIndices.length > 0) {
-      // Auto-heal by compacting indices for the affected list(s)
-      const affectedListIds = [currentList.id, newList?.id].filter(
-        (id): id is number => id !== undefined,
-      );
-
-      if (affectedListIds.length === 1) {
-        await tx.execute(sql`
-          WITH ordered AS (
-            SELECT id, ROW_NUMBER() OVER (ORDER BY "index", id) - 1 AS new_index
-            FROM "card"
-            WHERE "listId" = ${affectedListIds[0]} AND "deletedAt" IS NULL
-          )
-          UPDATE "card" c
-          SET "index" = o.new_index
-          FROM ordered o
-          WHERE c.id = o.id;
-        `);
-      } else if (affectedListIds.length === 2) {
-        await tx.execute(sql`
-          WITH ordered AS (
-            SELECT id,
-                   ROW_NUMBER() OVER (PARTITION BY "listId" ORDER BY "index", id) - 1 AS new_index
-            FROM "card"
-            WHERE "listId" IN (${sql.join(affectedListIds, sql`,`)}) AND "deletedAt" IS NULL
-          )
-          UPDATE "card" c
-          SET "index" = o.new_index
-          FROM ordered o
-          WHERE c.id = o.id;
-        `);
-      }
-
-      // Verify fix and rollback if necessary
-      const postFixDupes = await tx
-        .select({ index: cards.index, count: countExpr })
-        .from(cards)
-        .where(
-          and(inArray(cards.listId, affectedListIds), isNull(cards.deletedAt)),
-        )
-        .groupBy(cards.listId, cards.index)
-        .having(gt(countExpr, 1));
-
-      if (postFixDupes.length > 0) {
-        throw new Error(
-          `Invariant violation: duplicate card indices remain after compaction for card ${card.id}`,
-        );
-      }
-    }
+      })
+      .where(eq(cards.id, card.id));
 
     const updatedCard = await tx.query.cards.findFirst({
       columns: {
@@ -899,42 +715,134 @@ export const softDelete = async (
     const [result] = await tx
       .update(cards)
       .set({ deletedAt: args.deletedAt, deletedBy: args.deletedBy })
-      .where(eq(cards.id, args.cardId))
-      .returning({
-        id: cards.id,
-        listId: cards.listId,
-        index: cards.index,
-      });
+      .where(and(eq(cards.id, args.cardId), isNull(cards.deletedAt)))
+      .returning({ id: cards.id });
 
     if (!result)
       throw new Error(`Unable to soft delete card ID ${args.cardId}`);
 
-    await tx.execute(sql`
-      UPDATE card
-      SET index = index - 1
-      WHERE "listId" = ${result.listId} AND index > ${result.index} AND "deletedAt" IS NULL;
-    `);
-
-    const countExpr = sql<number>`COUNT(*)`.mapWith(Number);
-
-    const duplicateIndices = await tx
-      .select({
-        index: cards.index,
-        count: countExpr,
-      })
-      .from(cards)
-      .where(and(eq(cards.listId, result.listId), isNull(cards.deletedAt)))
-      .groupBy(cards.listId, cards.index)
-      .having(gt(countExpr, 1));
-
-    if (duplicateIndices.length > 0) {
-      throw new Error(
-        `Duplicate indices found after soft deleting ${result.id}`,
-      );
-    }
-
     return result;
   });
+};
+
+export const archive = async (
+  db: dbClient,
+  args: { cardId: number; archivedAt: Date; archivedBy: string },
+) => {
+  return db.transaction(async (tx) => {
+    const [result] = await tx
+      .update(cards)
+      .set({ archivedAt: args.archivedAt, archivedBy: args.archivedBy })
+      .where(and(eq(cards.id, args.cardId), activeCard))
+      .returning({ id: cards.id });
+
+    return !!result;
+  });
+};
+
+// Goes back to its own list, or the board's first list if that was deleted.
+export const unarchive = async (
+  db: dbClient,
+  args: { cardId: number; boardId: number; listPublicId: string },
+) => {
+  return db.transaction(async (tx) => {
+    const [list] = await tx
+      .select({ id: lists.id, publicId: lists.publicId, name: lists.name })
+      .from(lists)
+      .where(and(eq(lists.boardId, args.boardId), isNull(lists.deletedAt)))
+      .orderBy(
+        desc(eq(lists.publicId, args.listPublicId)),
+        asc(lists.position),
+        asc(lists.id),
+      )
+      .limit(1)
+      .for("update");
+
+    if (!list) return null;
+
+    const position = generateKeyBetween(...(await neighbours(tx, list.id)));
+
+    const [card] = await tx
+      .update(cards)
+      .set({
+        archivedAt: null,
+        archivedBy: null,
+        listId: list.id,
+        position,
+      })
+      .where(
+        and(
+          eq(cards.id, args.cardId),
+          isNull(cards.deletedAt),
+          isNotNull(cards.archivedAt),
+        ),
+      )
+      .returning({ id: cards.id });
+
+    return card ? list : null;
+  });
+};
+
+export const getArchivedByBoardId = async (
+  db: dbClient,
+  boardId: number,
+  args: { limit: number; search?: string; cursor?: string },
+) => {
+  const onBoard = inArray(
+    cards.listId,
+    db.select({ id: lists.id }).from(lists).where(eq(lists.boardId, boardId)),
+  );
+  const rows = await db.query.cards.findMany({
+    columns: {
+      publicId: true,
+      title: true,
+      cardNumber: true,
+      createdBy: true,
+      archivedAt: true,
+    },
+    with: {
+      archivedBy: { columns: { name: true } },
+      labels: {
+        with: {
+          label: { columns: { publicId: true, name: true, colourCode: true } },
+        },
+      },
+      list: { columns: { publicId: true, name: true } },
+    },
+    where: and(
+      isNull(cards.deletedAt),
+      isNotNull(cards.archivedAt),
+      onBoard,
+      args.search ? ilike(cards.title, `%${args.search}%`) : undefined,
+      await afterCursor(
+        db,
+        {
+          table: cards,
+          sort: cards.archivedAt,
+          publicId: cards.publicId,
+          scope: and(isNull(cards.deletedAt), onBoard),
+          order: "desc",
+        },
+        args.cursor,
+      ),
+    ),
+    orderBy: [desc(cards.archivedAt), desc(cards.publicId)],
+    limit: args.limit + 1,
+  });
+
+  const { items, nextCursor } = toPage(rows, args.limit);
+  return {
+    results: items.flatMap(({ archivedAt, ...card }) =>
+      archivedAt
+        ? {
+            ...card,
+            archivedAt,
+            labels: card.labels.map(({ label }) => label),
+          }
+        : [],
+    ),
+    nextCursor,
+  };
 };
 
 export const softDeleteAllByListIds = async (
@@ -943,17 +851,34 @@ export const softDeleteAllByListIds = async (
     listIds: number[];
     deletedAt: Date;
     deletedBy: string;
+    keepArchived?: boolean;
   },
 ) => {
   const updatedCards = await db
     .update(cards)
     .set({ deletedAt: args.deletedAt, deletedBy: args.deletedBy })
-    .where(and(inArray(cards.listId, args.listIds), isNull(cards.deletedAt)))
+    .where(
+      and(
+        inArray(cards.listId, args.listIds),
+        args.keepArchived ? activeCard : isNull(cards.deletedAt),
+      ),
+    )
     .returning({
       id: cards.id,
     });
 
   return updatedCards;
+};
+
+export const getAssignees = (db: dbClient, cardId: number) => {
+  return db
+    .select({ id: workspaceMembers.id, role: workspaceMembers.role })
+    .from(cardToWorkspaceMembers)
+    .innerJoin(
+      workspaceMembers,
+      eq(workspaceMembers.id, cardToWorkspaceMembers.workspaceMemberId),
+    )
+    .where(eq(cardToWorkspaceMembers.cardId, cardId));
 };
 
 export const hardDeleteCardMemberRelationship = async (
@@ -1007,11 +932,11 @@ export const getWorkspaceAndCardIdByCardPublicId = async (
   cardPublicId: string,
 ) => {
   const result = await db.query.cards.findFirst({
-    columns: { id: true, createdBy: true },
+    columns: { id: true, createdBy: true, archivedAt: true },
     where: and(eq(cards.publicId, cardPublicId), isNull(cards.deletedAt)),
     with: {
       list: {
-        columns: { name: true, publicId: true },
+        columns: { name: true, publicId: true, boardId: true },
         with: {
           board: {
             columns: {
@@ -1019,6 +944,7 @@ export const getWorkspaceAndCardIdByCardPublicId = async (
               workspaceId: true,
               visibility: true,
               name: true,
+              type: true,
             },
           },
         },
@@ -1030,10 +956,13 @@ export const getWorkspaceAndCardIdByCardPublicId = async (
     ? {
         id: result.id,
         createdBy: result.createdBy,
+        archivedAt: result.archivedAt,
         workspaceId: result.list.board.workspaceId,
         workspaceVisibility: result.list.board.visibility,
         listPublicId: result.list.publicId,
         listName: result.list.name,
+        boardId: result.list.boardId,
+        boardType: result.list.board.type,
         boardPublicId: result.list.board.publicId,
         boardName: result.list.board.name,
       }

@@ -1,9 +1,20 @@
-import { and, count, eq, isNull, ne, or } from "drizzle-orm";
+import {
+  and,
+  count,
+  countDistinct,
+  eq,
+  isNull,
+  ne,
+  or,
+  sql,
+} from "drizzle-orm";
 
 import type { dbClient } from "@kan/db/client";
 import type { MemberRole, MemberStatus } from "@kan/db/schema";
-import { workspaceMembers } from "@kan/db/schema";
+import { workspaceMembers, workspaces } from "@kan/db/schema";
 import { generateUID } from "@kan/shared/utils";
+
+import * as boardMemberRepo from "./boardMember.repo";
 
 export const getActiveCount = async (db: dbClient) => {
   const result = await db
@@ -19,12 +30,71 @@ export const getActiveCount = async (db: dbClient) => {
   return result[0]?.count ?? 0;
 };
 
+// Serialize membership mutations and Stripe quantity writes for the same workspace.
+export async function withWorkspaceLock<T>(
+  db: dbClient,
+  workspaceId: number,
+  operation: (connection: dbClient) => Promise<T>,
+): Promise<T> {
+  return db.transaction(async (tx) => {
+    await tx
+      .select({ id: workspaces.id })
+      .from(workspaces)
+      .where(eq(workspaces.id, workspaceId))
+      .for("update");
+    return operation(tx as unknown as dbClient);
+  });
+}
+
+export function getPendingByWorkspaceEmail(
+  db: dbClient,
+  workspaceId: number,
+  email: string,
+) {
+  return db.query.workspaceMembers.findFirst({
+    where: and(
+      eq(workspaceMembers.workspaceId, workspaceId),
+      eq(workspaceMembers.status, "invited"),
+      isNull(workspaceMembers.deletedAt),
+      eq(
+        sql`lower(trim(${workspaceMembers.email}))`,
+        email.trim().toLowerCase(),
+      ),
+    ),
+  });
+}
+
+export function revokePendingByWorkspaceEmail(
+  db: dbClient,
+  workspaceId: number,
+  email: string,
+  deletedBy: string,
+) {
+  return db
+    .update(workspaceMembers)
+    .set({ deletedAt: new Date(), deletedBy })
+    .where(
+      and(
+        eq(workspaceMembers.workspaceId, workspaceId),
+        eq(workspaceMembers.status, "invited"),
+        isNull(workspaceMembers.deletedAt),
+        eq(
+          sql`lower(trim(${workspaceMembers.email}))`,
+          email.trim().toLowerCase(),
+        ),
+      ),
+    );
+}
+
 export const getCountByWorkspaceId = async (
   db: dbClient,
   workspaceId: number,
+  options?: { includeUnsentInvites: boolean },
 ) => {
   const result = await db
-    .select({ count: count() })
+    .select({
+      count: countDistinct(sql`lower(trim(${workspaceMembers.email}))`),
+    })
     .from(workspaceMembers)
     .where(
       and(
@@ -32,7 +102,12 @@ export const getCountByWorkspaceId = async (
         isNull(workspaceMembers.deletedAt),
         or(
           eq(workspaceMembers.status, "active"),
-          eq(workspaceMembers.status, "invited"),
+          and(
+            eq(workspaceMembers.status, "invited"),
+            options?.includeUnsentInvites
+              ? undefined
+              : eq(workspaceMembers.inviteEmailSent, true),
+          ),
         ),
       ),
     );
@@ -50,6 +125,7 @@ export const create = async (
     role: MemberRole;
     roleId?: number | null;
     status: MemberStatus;
+    inviteEmailSent?: boolean;
   },
 ) => {
   const [result] = await db
@@ -63,6 +139,7 @@ export const create = async (
       role: memberInput.role,
       roleId: memberInput.roleId ?? null,
       status: memberInput.status,
+      inviteEmailSent: memberInput.inviteEmailSent,
     })
     .returning({
       id: workspaceMembers.id,
@@ -135,29 +212,10 @@ export const acceptInvite = async (
   const [result] = await db
     .update(workspaceMembers)
     .set({ status: "active", userId: args.userId })
-    .where(eq(workspaceMembers.id, args.memberId))
-    .returning({
-      id: workspaceMembers.id,
-      publicId: workspaceMembers.publicId,
-    });
-
-  return result;
-};
-
-export const softDelete = async (
-  db: dbClient,
-  args: {
-    memberId: number;
-    deletedAt: Date;
-    deletedBy: string;
-  },
-) => {
-  const [result] = await db
-    .update(workspaceMembers)
-    .set({ deletedAt: args.deletedAt, deletedBy: args.deletedBy })
     .where(
       and(
         eq(workspaceMembers.id, args.memberId),
+        eq(workspaceMembers.status, "invited"),
         isNull(workspaceMembers.deletedAt),
       ),
     )
@@ -167,6 +225,48 @@ export const softDelete = async (
     });
 
   return result;
+};
+
+export const markInviteEmailSent = (db: dbClient, memberId: number) =>
+  db
+    .update(workspaceMembers)
+    .set({ inviteEmailSent: true })
+    .where(
+      and(
+        eq(workspaceMembers.id, memberId),
+        isNull(workspaceMembers.deletedAt),
+      ),
+    );
+
+export const softDelete = async (
+  db: dbClient,
+  args: {
+    memberId: number;
+    deletedAt: Date;
+    deletedBy: string;
+  },
+) => {
+  return db.transaction(async (tx) => {
+    const [result] = await tx
+      .update(workspaceMembers)
+      .set({ deletedAt: args.deletedAt, deletedBy: args.deletedBy })
+      .where(
+        and(
+          eq(workspaceMembers.id, args.memberId),
+          isNull(workspaceMembers.deletedAt),
+        ),
+      )
+      .returning({
+        id: workspaceMembers.id,
+        publicId: workspaceMembers.publicId,
+      });
+
+    if (result) {
+      await boardMemberRepo.removeAllForMember(tx, result.id);
+    }
+
+    return result;
+  });
 };
 
 export const unpauseAllMembers = async (db: dbClient, workspaceId: number) => {

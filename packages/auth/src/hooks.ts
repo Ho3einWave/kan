@@ -1,13 +1,15 @@
 import { PutObjectCommand } from "@aws-sdk/client-s3";
 import { createAuthMiddleware } from "better-auth/api";
-import { env } from "next-runtime-env";
 
 import type { dbClient } from "@kan/db/client";
 import * as memberRepo from "@kan/db/repository/member.repo";
 import * as userRepo from "@kan/db/repository/user.repo";
-import { createSubscriber, triggerSubscriberWorkflow } from "@kan/email";
+import * as workspaceRepo from "@kan/db/repository/workspace.repo";
+import { subscriber } from "@kan/email";
 import { createLogger } from "@kan/logger";
 import { createS3Client } from "@kan/shared";
+import { captureServerEvent } from "@kan/shared/analytics";
+import { env } from "@kan/shared/env";
 
 import { downloadImage } from "./utils";
 
@@ -39,10 +41,7 @@ export function createDatabaseHooks(db: dbClient) {
             if (!pendingInvitation) {
               return Promise.resolve(false);
             }
-
-            // Fall through to any additional checks below
           }
-          // Enforce allowed domains (OIDC/social) if configured
           const allowed = process.env.BETTER_AUTH_ALLOWED_DOMAINS?.split(",")
             .map((d) => d.trim().toLowerCase())
             .filter(Boolean);
@@ -55,6 +54,8 @@ export function createDatabaseHooks(db: dbClient) {
           return Promise.resolve(true);
         },
         async after(user: BetterAuthUser, _context: unknown) {
+          captureServerEvent(user.id, "user.signup");
+
           let avatarKey = user.image;
           const storageDomain = process.env.NEXT_PUBLIC_STORAGE_DOMAIN;
           if (
@@ -103,7 +104,7 @@ export function createDatabaseHooks(db: dbClient) {
               ? `${env("NEXT_PUBLIC_STORAGE_URL")}/${env("NEXT_PUBLIC_AVATAR_BUCKET_NAME")}/${avatarKey}`
               : undefined;
 
-            await createSubscriber({
+            await subscriber?.subscribers.create({
               publicId: user.id,
               email: user.email,
               externalId: user.id,
@@ -127,8 +128,9 @@ export function createDatabaseHooks(db: dbClient) {
               { workflowId: "user-signup", userId: user.id, email: user.email },
               "Triggering user-signup workflow",
             );
-            await triggerSubscriberWorkflow("user-signup", {
-              publicId: user.id,
+            await subscriber?.workflows.trigger({
+              key: "user-signup",
+              subscriber: { publicId: user.id },
             });
             log.info(
               { workflowId: "user-signup", userId: user.id },
@@ -157,11 +159,42 @@ export function createMiddlewareHooks(db: dbClient) {
         if (userId && memberPublicId) {
           const member = await memberRepo.getByPublicId(db, memberPublicId);
 
-          if (member?.id) {
-            await memberRepo.acceptInvite(db, {
-              memberId: member.id,
-              userId,
-            });
+          if (member?.status === "invited" && !member.deletedAt) {
+            const user = await userRepo.getById(db, userId);
+            if (
+              user?.email.trim().toLowerCase() !==
+              member.email.trim().toLowerCase()
+            )
+              return;
+            await memberRepo.withWorkspaceLock(
+              db,
+              member.workspaceId,
+              async (connection) => {
+                const pending = await memberRepo.getByPublicId(
+                  connection,
+                  memberPublicId,
+                );
+                if (pending?.status !== "invited" || pending.deletedAt) return;
+                if (
+                  await workspaceRepo.isUserInWorkspace(
+                    connection,
+                    userId,
+                    pending.workspaceId,
+                  )
+                ) {
+                  await memberRepo.softDelete(connection, {
+                    memberId: pending.id,
+                    deletedBy: userId,
+                    deletedAt: new Date(),
+                  });
+                } else {
+                  await memberRepo.acceptInvite(connection, {
+                    memberId: pending.id,
+                    userId,
+                  });
+                }
+              },
+            );
           }
         }
       }

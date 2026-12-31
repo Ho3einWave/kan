@@ -1,9 +1,12 @@
-import { and, asc, count, eq, gt, inArray, isNull, or } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, isNull, or } from "drizzle-orm";
 
 import type { dbClient } from "@kan/db/client";
 import type { ActivityType } from "@kan/db/schema";
 import { cardActivities, comments } from "@kan/db/schema";
 import { generateUID } from "@kan/shared/utils";
+
+import { listIndex } from "./list.repo";
+import { afterCursor, toPage } from "./pagination";
 
 export const getCount = async (db: dbClient) => {
   const result = await db.select({ count: count() }).from(cardActivities);
@@ -81,7 +84,10 @@ export const bulkCreate = async (
     toTitle?: string;
     fromDescription?: string;
     toDescription?: string;
-    createdBy: string;
+    createdBy: string | null;
+    createdAt?: Date;
+    commentId?: number;
+    toComment?: string;
     fromDueDate?: Date;
     toDueDate?: Date;
     sourceBoardId?: number;
@@ -104,13 +110,13 @@ export const bulkCreate = async (
 export const getPaginatedActivities = async (
   db: dbClient,
   cardId: number,
-  options?: {
-    limit?: number;
-    cursor?: Date; // createdAt cursor for pagination
+  options: {
+    limit: number;
+    cursor?: string;
+    order: "oldest" | "newest";
   },
 ) => {
-  const limit = options?.limit ?? 20;
-  const cursor = options?.cursor;
+  const { limit, order } = options;
 
   const validComments = await db
     .select({ id: comments.id })
@@ -118,6 +124,18 @@ export const getPaginatedActivities = async (
     .where(and(eq(comments.cardId, cardId), isNull(comments.deletedAt)));
 
   const validCommentIds = validComments.map((comment) => comment.id);
+
+  const cursorCondition = await afterCursor(
+    db,
+    {
+      table: cardActivities,
+      sort: cardActivities.createdAt,
+      publicId: cardActivities.publicId,
+      scope: eq(cardActivities.cardId, cardId),
+      order: order === "newest" ? "desc" : "asc",
+    },
+    options.cursor,
+  );
 
   const activities = await db.query.cardActivities.findMany({
     columns: {
@@ -135,7 +153,7 @@ export const getPaginatedActivities = async (
     },
     where: and(
       eq(cardActivities.cardId, cardId),
-      cursor ? gt(cardActivities.createdAt, cursor) : undefined,
+      cursorCondition,
       or(
         isNull(cardActivities.commentId),
         inArray(cardActivities.commentId, validCommentIds),
@@ -146,15 +164,15 @@ export const getPaginatedActivities = async (
         columns: {
           publicId: true,
           name: true,
-          index: true,
         },
+        extras: { index: listIndex.as("index") },
       },
       toList: {
         columns: {
           publicId: true,
           name: true,
-          index: true,
         },
+        extras: { index: listIndex.as("index") },
       },
       label: {
         columns: {
@@ -202,19 +220,15 @@ export const getPaginatedActivities = async (
         },
       },
     },
-    orderBy: asc(cardActivities.createdAt), // required for merging and pagination
-    limit: limit + 1, // fetch one extra to check if there are more
+    orderBy:
+      order === "newest"
+        ? [desc(cardActivities.createdAt), desc(cardActivities.publicId)]
+        : [asc(cardActivities.createdAt), asc(cardActivities.publicId)],
+    limit: limit + 1,
   });
 
-  const hasMore = activities.length > limit;
-  const items = activities.slice(0, limit);
-  const nextCursor = hasMore ? items[items.length - 1]?.createdAt : undefined;
-
-  return {
-    activities: items,
-    hasMore,
-    nextCursor,
-  };
+  const { items, nextCursor } = toPage(activities, limit);
+  return { activities: items, nextCursor };
 };
 
 export type PaginatedActivitiesResult = Awaited<

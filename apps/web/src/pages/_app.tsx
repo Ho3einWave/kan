@@ -1,23 +1,26 @@
 import "~/styles/globals.css";
 import "~/utils/i18n";
 
-import type { NextPage, Viewport } from "next";
+import type { NextPage } from "next";
 import type { AppProps, AppType } from "next/app";
 import type { ReactElement, ReactNode } from "react";
 import { Noto_Sans_Arabic, Plus_Jakarta_Sans } from "next/font/google";
-import Script from "next/script";
-import { env } from "next-runtime-env";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ThemeProvider } from "next-themes";
 import posthog from "posthog-js";
 import { PostHogProvider } from "posthog-js/react";
-import { useEffect } from "react";
 
+import { env } from "@kan/shared/env";
+
+import { ApiUnavailableBanner } from "~/components/ApiUnavailableBanner";
+import { env as appEnv } from "~/env";
 import { FontSizeProvider } from "~/providers/font-size";
 import { KeyboardShortcutProvider } from "~/providers/keyboard-shortcuts";
 import { LinguiProviderWrapper } from "~/providers/lingui";
 import { ModalProvider } from "~/providers/modal";
 import { PopupProvider } from "~/providers/popup";
-import { api } from "~/utils/api";
+
+const queryClient = new QueryClient();
 
 const jakarta = Plus_Jakarta_Sans({
   subsets: ["latin"],
@@ -38,20 +41,7 @@ const primaryFamily = (font: { style: { fontFamily: string } }) =>
 const jakartaFamily = primaryFamily(jakarta);
 const notoFamily = primaryFamily(notoSansArabic);
 
-export const metadata = {
-  title: "Kan",
-  description: "The open source Trello alternative",
-  icons: [{ rel: "icon", url: "/favicon.ico" }],
-};
-
-export const viewport: Viewport = {
-  width: "device-width",
-  initialScale: 1,
-  maximumScale: 1,
-  userScalable: false,
-};
-
-export type NextPageWithLayout<P = {}, IP = P> = NextPage<P, IP> & {
+export type NextPageWithLayout<P = object, IP = P> = NextPage<P, IP> & {
   getLayout?: (page: ReactElement) => ReactNode;
 };
 
@@ -62,18 +52,30 @@ type AppPropsWithLayout = AppProps & {
 const MyApp: AppType = ({ Component, pageProps }: AppPropsWithLayout) => {
   const posthogKey = env("NEXT_PUBLIC_POSTHOG_KEY");
 
-  useEffect(() => {
-    if (posthogKey) {
-      posthog.init(posthogKey, {
-        api_host: env("NEXT_PUBLIC_POSTHOG_HOST"),
-        person_profiles: "identified_only",
-        defaults: "2025-05-24",
-        loaded: (posthog) => {
-          if (process.env.NODE_ENV === "development") posthog.debug();
-        },
-      });
-    }
-  }, [posthogKey]);
+  // Initialised during render rather than in an effect: React runs child
+  // effects first, so the dashboard's identify call would otherwise be lost.
+  if (typeof window !== "undefined" && posthogKey && !posthog.__loaded) {
+    posthog.init(posthogKey, {
+      api_host: env("NEXT_PUBLIC_POSTHOG_HOST"),
+      person_profiles: "identified_only",
+      defaults: "2025-05-24",
+      // Cancelled requests (e.g. a refetch replacing one still in flight)
+      // reject with AbortError; they aren't errors.
+      before_send: (event) =>
+        event.event === "$exception" &&
+        (
+          event.properties.$exception_list as
+            { type?: string; value?: string }[] | undefined
+        )?.some(
+          (e) => e.type === "AbortError" || e.value?.startsWith("AbortError"),
+        )
+          ? null
+          : event,
+      loaded: (posthog) => {
+        if (appEnv.NODE_ENV === "development") posthog.debug();
+      },
+    });
+  }
 
   const getLayout = Component.getLayout ?? ((page) => page);
 
@@ -81,51 +83,50 @@ const MyApp: AppType = ({ Component, pageProps }: AppPropsWithLayout) => {
     <>
       <style jsx global>{`
         html {
-          font-family: ${jakartaFamily}, ${notoFamily}, sans-serif;
+          --font-jakarta: ${jakartaFamily}, ${notoFamily}, sans-serif;
+          font-family: var(--font-jakarta);
         }
         html[dir="rtl"],
         html[dir="rtl"] main {
-          font-family: ${notoFamily}, ${jakartaFamily}, sans-serif;
+          --font-jakarta: ${notoFamily}, ${jakartaFamily}, sans-serif;
+          font-family: var(--font-jakarta);
         }
         body {
           position: relative;
         }
       `}</style>
-      {env("NEXT_PUBLIC_UMAMI_ID") && (
-        <Script
-          defer
-          src="https://cloud.umami.is/script.js"
-          data-website-id={env("NEXT_PUBLIC_UMAMI_ID")}
-        />
-      )}
+      {/* eslint-disable-next-line @next/next/no-sync-scripts -- runtime env must load before the app reads it */}
       <script src="/__ENV.js" />
       <main className="font-sans">
-        <KeyboardShortcutProvider>
-          <LinguiProviderWrapper>
-            <FontSizeProvider>
-              <ThemeProvider
-                attribute="class"
-                defaultTheme="system"
-                enableSystem
-              >
-                <ModalProvider>
-                  <PopupProvider>
-                    {posthogKey ? (
-                      <PostHogProvider client={posthog}>
-                        {getLayout(<Component {...pageProps} />)}
-                      </PostHogProvider>
-                    ) : (
-                      getLayout(<Component {...pageProps} />)
-                    )}
-                  </PopupProvider>
-                </ModalProvider>
-              </ThemeProvider>
-            </FontSizeProvider>
-          </LinguiProviderWrapper>
-        </KeyboardShortcutProvider>
+        <QueryClientProvider client={queryClient}>
+          <KeyboardShortcutProvider>
+            <LinguiProviderWrapper>
+              <FontSizeProvider>
+                <ThemeProvider
+                  attribute="class"
+                  defaultTheme="system"
+                  enableSystem
+                >
+                  <ModalProvider>
+                    <PopupProvider>
+                      <ApiUnavailableBanner />
+                      {posthogKey ? (
+                        <PostHogProvider client={posthog}>
+                          {getLayout(<Component {...pageProps} />)}
+                        </PostHogProvider>
+                      ) : (
+                        getLayout(<Component {...pageProps} />)
+                      )}
+                    </PopupProvider>
+                  </ModalProvider>
+                </ThemeProvider>
+              </FontSizeProvider>
+            </LinguiProviderWrapper>
+          </KeyboardShortcutProvider>
+        </QueryClientProvider>
       </main>
     </>
   );
 };
 
-export default api.withTRPC(MyApp);
+export default MyApp;

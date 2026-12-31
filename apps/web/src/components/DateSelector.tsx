@@ -1,3 +1,4 @@
+import { t } from "@lingui/core/macro";
 import {
   addMonths,
   eachDayOfInterval,
@@ -70,7 +71,6 @@ const DateSelector = ({
 
   const handleDateClick = (date: Date, e: React.MouseEvent) => {
     e.stopPropagation();
-    // If clicking the same date that's already selected, unselect it
     if (selectedDate && isSameDay(date, selectedDate)) {
       onDateSelect?.(undefined);
     } else {
@@ -140,6 +140,18 @@ const DateSelector = ({
           </button>
         ))}
       </div>
+      {selectedDate && onDateSelect && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onDateSelect(undefined);
+          }}
+          className="mt-3 w-full rounded-md px-2 py-1.5 text-xs font-medium text-light-900 hover:bg-light-200 dark:text-dark-950 dark:hover:bg-dark-200"
+        >
+          {t`Remove due date`}
+        </button>
+      )}
     </div>
   );
 };

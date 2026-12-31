@@ -1,6 +1,19 @@
 import type { Locale as DateFnsLocale } from "date-fns";
 import { useLingui } from "@lingui/react";
-import { de, enGB, es, faIR, fr, it, nl, pl, ptBR, ru } from "date-fns/locale";
+import {
+  da,
+  de,
+  enGB,
+  es,
+  faIR,
+  fr,
+  it,
+  nl,
+  pl,
+  ptBR,
+  ru,
+  tr,
+} from "date-fns/locale";
 
 import type { Locale } from "~/locales";
 import { useLinguiContext } from "~/providers/lingui";
@@ -19,7 +32,9 @@ export function useLocalisation() {
     nl,
     ru,
     pl,
-    ptbr: ptBR,
+    "pt-BR": ptBR,
+    da,
+    tr,
     fa: faIR,
   };
 
@@ -35,6 +50,6 @@ export function useLocalisation() {
     dateLocale: currentDateLocale,
     setLocale: handleSetLocale,
     availableLocales,
-    formatNumber: i18n.number,
+    formatNumber: i18n.number.bind(i18n),
   };
 }
